@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Safe Screen Recorder</title>
+  <style>
+    :root {
+      color-scheme: dark light;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: #111827;
+      color: #f9fafb;
+    }
+
+    main {
+      width: min(900px, calc(100vw - 32px));
+      background: #1f2937;
+      border: 1px solid #374151;
+      border-radius: 18px;
+      padding: 24px;
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35);
+    }
+
+    h1 {
+      margin: 0 0 8px;
+      font-size: clamp(1.7rem, 4vw, 2.4rem);
+    }
+
+    p, small {
+      color: #d1d5db;
+      line-height: 1.5;
+    }
+
+    .options {
+      display: grid;
+      gap: 12px;
+      margin: 18px 0;
+    }
+
+    .check,
+    label.select-label {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 12px;
+      border: 1px solid #374151;
+      border-radius: 12px;
+      background: #111827;
+      font-weight: 650;
+    }
+
+    .check input { width: 18px; height: 18px; }
+
+    select {
+      margin-left: auto;
+      max-width: 240px;
+      padding: 9px 10px;
+      border: 1px solid #4b5563;
+      border-radius: 10px;
+      background: #111827;
+      color: #f9fafb;
+      font: inherit;
+    }
+
+    details {
+      margin: 12px 0 18px;
+      color: #d1d5db;
+    }
+
+    summary {
+      cursor: pointer;
+      font-weight: 700;
+      color: #f9fafb;
+    }
+
+    .buttons {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin: 18px 0;
+    }
+
+    button,
+    a.download {
+      border: 0;
+      border-radius: 999px;
+      padding: 12px 18px;
+      font: inherit;
+      font-weight: 750;
+      cursor: pointer;
+      background: #60a5fa;
+      color: #0b1220;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    button.secondary {
+      background: #374151;
+      color: #f9fafb;
+    }
+
+    button.danger {
+      background: #f87171;
+      color: #111827;
+    }
+
+    button:disabled,
+    a.download[aria-disabled="true"] {
+      opacity: 0.45;
+      cursor: not-allowed;
+      pointer-events: none;
+    }
+
+    video {
+      width: 100%;
+      max-height: 55vh;
+      background: #030712;
+      border: 1px solid #374151;
+      border-radius: 14px;
+      margin-top: 16px;
+    }
+
+    .status {
+      min-height: 1.5em;
+      padding: 12px;
+      border-radius: 10px;
+      background: #111827;
+      color: #e5e7eb;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Safe Screen Recorder</h1>
+    <p>
+      Click <strong>Start recording</strong>, choose a tab/window/screen, and enable <strong>Share audio</strong>
+      in the browser picker when it appears. The defaults are intentionally conservative for smooth playback in VLC and other players.
+    </p>
+
+    <section class="options" aria-label="Recording options">
+      <label class="select-label">
+        Quality
+        <select id="quality">
+          <option value="normal" selected>Normal — 30 FPS, compatible</option>
+          <option value="smooth">Smooth — 60 FPS</option>
+          <option value="small">Small file — 24 FPS</option>
+        </select>
+      </label>
+
+      <label class="check">
+        <input id="displayAudio" type="checkbox" checked />
+        Capture tab/system audio when available
+      </label>
+
+      <label class="check">
+        <input id="micAudio" type="checkbox" />
+        Also mix microphone audio
+      </label>
+    </section>
+
+    <details>
+      <summary>Notes</summary>
+      <p>
+        This version avoids forced 4K capture, 240 FPS, VP9-first encoding, and very high manual bitrates.
+        Those settings can create recordings that lag, glitch, or fail in VLC. The recorder now prefers VP8 WebM and lets the browser choose a sane bitrate.
+      </p>
+    </details>
+
+    <div class="buttons">
+      <button id="startBtn">Start recording</button>
+      <button id="pauseBtn" class="secondary" disabled>Pause</button>
+      <button id="stopBtn" class="danger" disabled>Stop</button>
+      <a id="download" class="download" aria-disabled="true">Download recording</a>
+    </div>
+
+    <div id="status" class="status">Ready.</div>
+    <video id="preview" controls autoplay muted playsinline></video>
+  </main>
+
+  <script>
+    const startBtn = document.querySelector("#startBtn");
+    const pauseBtn = document.querySelector("#pauseBtn");
+    const stopBtn = document.querySelector("#stopBtn");
+    const downloadLink = document.querySelector("#download");
+    const preview = document.querySelector("#preview");
+    const statusBox = document.querySelector("#status");
+
+    let displayStream = null;
+    let micStream = null;
+    let mixedStream = null;
+    let audioContext = null;
+    let recorder = null;
+    let chunks = [];
+    let currentObjectUrl = null;
+    let startedAt = 0;
+    let timer = null;
+
+    const QUALITY = {
+      normal: { fps: 30, label: "Normal" },
+      smooth: { fps: 60, label: "Smooth" },
+      small: { fps: 24, label: "Small file" }
+    };
+
+    function setStatus(message) {
+      statusBox.textContent = message;
+    }
+
+    function setRecordingUi(isRecording) {
+      startBtn.disabled = isRecording;
+      pauseBtn.disabled = !isRecording;
+      stopBtn.disabled = !isRecording;
+    }
+
+    function supportedMimeType() {
+      // VP8 is deliberately preferred over VP9 here because it is usually easier
+      // for desktop players like VLC to decode smoothly, especially for screen recordings.
+      const candidates = [
+        "video/webm;codecs=vp8,opus",
+        "video/webm;codecs=vp8",
+        "video/webm"
+      ];
+      return candidates.find(type => MediaRecorder.isTypeSupported(type)) || "";
+    }
+
+    function stopTracks(stream) {
+      if (!stream) return;
+      stream.getTracks().forEach(track => track.stop());
+    }
+
+    function resetDownload() {
+      if (currentObjectUrl) URL.revokeObjectURL(currentObjectUrl);
+      currentObjectUrl = null;
+      downloadLink.removeAttribute("href");
+      downloadLink.removeAttribute("download");
+      downloadLink.setAttribute("aria-disabled", "true");
+    }
+
+    async function cleanup() {
+      clearInterval(timer);
+      timer = null;
+      stopTracks(displayStream);
+      stopTracks(micStream);
+      stopTracks(mixedStream);
+      if (audioContext) await audioContext.close().catch(() => {});
+      displayStream = null;
+      micStream = null;
+      mixedStream = null;
+      audioContext = null;
+    }
+
+    async function createMixedStream(screenStream, microphoneStream) {
+      const videoTracks = screenStream.getVideoTracks();
+      if (!videoTracks.length) throw new Error("No video track was returned by the browser.");
+
+      const audioTracks = [
+        ...screenStream.getAudioTracks(),
+        ...(microphoneStream ? microphoneStream.getAudioTracks() : [])
+      ];
+
+      if (!audioTracks.length) {
+        return new MediaStream(videoTracks);
+      }
+
+      audioContext = new AudioContext({ sampleRate: 48000 });
+      const destination = audioContext.createMediaStreamDestination();
+
+      for (const track of audioTracks) {
+        const oneTrackStream = new MediaStream([track]);
+        const source = audioContext.createMediaStreamSource(oneTrackStream);
+        source.connect(destination);
+      }
+
+      return new MediaStream([
+        ...videoTracks,
+        ...destination.stream.getAudioTracks()
+      ]);
+    }
+
+    function getSelectedQuality() {
+      const key = document.querySelector("#quality").value;
+      return QUALITY[key] || QUALITY.normal;
+    }
+
+    function describeTracks(stream) {
+      const videoTrack = stream.getVideoTracks()[0];
+      const settings = videoTrack ? videoTrack.getSettings() : {};
+      const quality = getSelectedQuality();
+      const audioCount = stream.getAudioTracks().length;
+
+      return [
+        "Recording...",
+        `Mode: ${quality.label}`,
+        `Requested FPS: ${quality.fps}`,
+        `Browser reported: ${settings.width || "?"}×${settings.height || "?"} @ ${settings.frameRate || "?"} FPS`,
+        `Audio tracks in final recording: ${audioCount}`,
+        "Tip: select a browser tab instead of the full screen for smoother recordings."
+      ].join("\n");
+    }
+
+    async function startRecording() {
+      resetDownload();
+      chunks = [];
+
+      const quality = getSelectedQuality();
+      const wantDisplayAudio = document.querySelector("#displayAudio").checked;
+      const wantMicAudio = document.querySelector("#micAudio").checked;
+
+      try {
+        if (!navigator.mediaDevices?.getDisplayMedia) {
+          throw new Error("This browser does not support screen recording. Try a recent Chrome, Edge, Firefox, or Safari browser.");
+        }
+
+        displayStream = await navigator.mediaDevices.getDisplayMedia({
+          video: {
+            cursor: "always",
+            frameRate: { ideal: quality.fps, max: quality.fps }
+          },
+          audio: wantDisplayAudio ? {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+            sampleRate: 48000,
+            channelCount: 2
+          } : false,
+          // Unsupported browsers ignore these hints.
+          surfaceSwitching: "include",
+          systemAudio: "include"
+        });
+
+        if (wantMicAudio) {
+          micStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+              sampleRate: 48000,
+              channelCount: 1
+            },
+            video: false
+          });
+        }
+
+        mixedStream = await createMixedStream(displayStream, micStream);
+        preview.srcObject = mixedStream;
+        preview.muted = true;
+        await preview.play().catch(() => {});
+
+        const mimeType = supportedMimeType();
+        const options = {};
+        if (mimeType) options.mimeType = mimeType;
+
+        // Do not force extreme bitrates. Letting the browser pick the bitrate is
+        // usually more stable and produces files that VLC can decode more reliably.
+        recorder = new MediaRecorder(mixedStream, options);
+
+        recorder.ondataavailable = event => {
+          if (event.data && event.data.size > 0) chunks.push(event.data);
+        };
+
+        recorder.onstop = async () => {
+          const finalMimeType = recorder.mimeType || mimeType || "video/webm";
+          const blob = new Blob(chunks, { type: finalMimeType });
+          currentObjectUrl = URL.createObjectURL(blob);
+
+          preview.srcObject = null;
+          preview.src = currentObjectUrl;
+          preview.muted = false;
+          preview.controls = true;
+
+          downloadLink.href = currentObjectUrl;
+          downloadLink.download = `screen-recording-${new Date().toISOString().replace(/[:.]/g, "-")}.webm`;
+          downloadLink.removeAttribute("aria-disabled");
+
+          await cleanup();
+          setRecordingUi(false);
+          pauseBtn.textContent = "Pause";
+          setStatus(`Done. Size: ${(blob.size / 1024 / 1024).toFixed(1)} MB\nFormat: ${finalMimeType}`);
+        };
+
+        displayStream.getVideoTracks()[0].addEventListener("ended", () => {
+          if (recorder && recorder.state !== "inactive") recorder.stop();
+        });
+
+        recorder.start(1000);
+        startedAt = Date.now();
+        setRecordingUi(true);
+        setStatus(describeTracks(mixedStream));
+
+        timer = setInterval(() => {
+          const seconds = Math.floor((Date.now() - startedAt) / 1000);
+          setStatus(`${describeTracks(mixedStream)}\nElapsed: ${seconds}s`);
+        }, 1000);
+      } catch (error) {
+        await cleanup();
+        setRecordingUi(false);
+        setStatus(`Error: ${error.message}`);
+      }
+    }
+
+    startBtn.addEventListener("click", startRecording);
+
+    pauseBtn.addEventListener("click", () => {
+      if (!recorder) return;
+      if (recorder.state === "recording") {
+        recorder.pause();
+        pauseBtn.textContent = "Resume";
+        setStatus("Paused.");
+      } else if (recorder.state === "paused") {
+        recorder.resume();
+        pauseBtn.textContent = "Pause";
+        setStatus(describeTracks(mixedStream));
+      }
+    });
+
+    stopBtn.addEventListener("click", () => {
+      if (recorder && recorder.state !== "inactive") recorder.stop();
+    });
+  </script>
+</body>
+</html>
